@@ -1,0 +1,9 @@
+# managed-by: install-sstpd.sh
+# 站点回程路由：隧道建立时由 /etc/ppp/ip-up.d/95-sstpd-routes 读取本文件自动
+#   ip route replace <网段> via <对端隧道IP> dev pppN
+#   nft add element inet sstpd site_nets { <网段> }     # 让站点内网互访免 SNAT
+# 格式:  <chap-secrets 里的用户名>=<该站点内网网段>[,<网段>...]
+# 改完本文件：让该隧道断开重连一次即生效（已建立的隧道不会自动更新）
+# 不需要回程路由（只允许对端访问 VPN 内 / 走服务端上网）的用户，写 # 注释掉即可
+ros1=192.168.30.0/24
+ros2=192.168.40.0/24,192.168.41.0/24
