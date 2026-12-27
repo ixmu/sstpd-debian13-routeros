@@ -36,7 +36,7 @@
   站点A路由器: 192.168.30.0/24 -> 10.0.0.4            ← 你要在站点A的路由器上加
 ```
 
-> **重要**：sstpd 是 **单进程 Python**，上游 README 明确写了 “High CPU usage”。这台机器只有 1 vCPU/464MB，够跑几条 SSTP 隧道做内网互通/运维通道，但**不适合当大流量出口**。大流量建议 WireGuard，或把 SSTP 只作为“只能出 443”时的兜底通道。
+> **重要**：sstpd 是 **单进程 Python**，TLS 与 SSTP 帧封装全部在那一个线程里完成。沙箱实测：**单会话跑到 272 Mbit/s 时已经占满 1 个核，两条会话并发合计只有 299 Mbit/s**（加 vCPU 不解决问题，见 §15.1）。跑几条隧道做内网互通/运维通道完全够，但**不适合当大流量出口**。大流量建议 WireGuard，或把 SSTP 只作为“只能出 443”时的兜底通道；确实需要 SSTP 高吞吐时看 §15（accel-ppp 同机实测对比）。
 
 ---
 
@@ -508,12 +508,27 @@ done
 
 ---
 
-## 10. 性能与容量预期（这台 1 vCPU / 464MB 机器）
+## 10. 性能与容量预期（沙箱实测，非估算）
 
-* 内存：sstpd 常驻约几十 MB，每条隧道 fork 一个 pppd（几百 KB）。464MB 足够（同时几十条隧道无压力）。
-* CPU：TLS 在 Python 里做，1 vCPU 是主要瓶颈；**1~4 条隧道的运维/内网互通用途完全够**，跑满带宽不现实。CPU 占用可先用 `systemctl status sstpd` / `top -p $(pgrep -f 'bin/sstpd'|head -1)` 观察。
-* 想省 CPU：`sstpd.ini` 里加 `ciphers = ECDHE-RSA-AES128-GCM-SHA256`（AES-NI 硬件加速、 handshake 开销小），并保证内核 `aesni_intel` 已加载（`dmesg | grep -i aes`）。
-* 单进程 + 单核意味着大流量时会明显抬 RTT；真需要大流量：`WireGuard over UDP/443`（或 `AnyDesk/Tailsync` 之类），或把 sstpd 放到更强的机器上。
+实测环境：Debian 13 沙箱，**4 vCPU / 3.9 GB**，ppp 2.5.2，OpenSSL 3.5，TLS 1.3 / `TLS_AES_256_GCM_SHA384`，MTU 1400，`sstpc` 客户端与服务端**同机**（也就是这 4 个核还要分给客户端一份，下面的吞吐值是偏保守的下限）。
+
+| 指标 | 实测值 |
+|---|---|
+| 内存 | sstpd 主进程 **30 MB** + 每会话一个 pppd **≈9.7 MB**（两条会话合计 ≈50 MB）。512 MB 的机器能开几十条隧道 |
+| 单会话 TCP 上行 | **272 Mbit/s**，sstpd 进程 11.90s CPU / 12.2s 挂钟 ≈ **0.98 核**（已顶到单线程天花板） |
+| 单会话 TCP 下行 | **112 Mbit/s**（同理会占约 1 核，方向性开销来自 SSTP 分帧+ACK 路径） |
+| 单会话 4 并发流 | **265 Mbit/s** —— 和单流一样快，证明瓶颈是**那一个核**，不是带宽 |
+| 两条会话并发 | 151 + 148 = **299 Mbit/s**，服务端 CPU 1.03 核；**每会话的服务端 pppd 子进程 CPU = 0.00s**（数据面在 `ppp_async` 内核态搬运），所以 1 核全花在 sstpd 自己身上 |
+| UDP 100 Mbit/s | **0% 丢包**（sstpd 0.71 核），隧道内延迟增量 <3 ms |
+| 空闲（会话保持 + keepalive） | 20s 内 **0.01s** CPU，常驻开销可以忽略 |
+| 单条隧道的 CPU 成本 | 约 **0.35 核 / 100 Mbit/s**（持续满速时）。平均 10 Mbit/s 的话约 0.035 核，可以忽略 |
+
+要点：
+* **1~4 条隧道的内网互通/运维通道完全够**，别指望它当出口跑满带宽。
+* 单进程 + 单核意味着大流量时 RTT 明显抬升；**sstpd 的上限 = 1 个核，与机器核数无关**。
+* 想省 CPU：`sstpd.ini` 里加 `ciphers = ECDHE-RSA-AES128-GCM-SHA256`（AES-NI 硬件加速、握手开销小），并确认内核 `aesni_intel` 已加载（`dmesg | grep -i aes`）。
+* 观测手段：`systemctl status sstpd`、`top -H -p $(pgrep -f 'bin/sstpd'|head -1)`、`nft list table inet sstpd`。
+* 真需要 SSTP 大吞吐 → §15（accel-ppp，按会话吃多核）；真需要带宽 → **WireGuard**（RouterOS v7.13+ 原生支持），SSTP 只当“只能出 TCP/443”时的兜底。
 
 ---
 
@@ -532,7 +547,7 @@ sstpc --user ros1 --password '强口令' --cert-warn --log-stderr sstp://sstp.ex
 * 这台**服务端**别装 `sstp-client`（crypto binding，§8）。
 
 **C. Windows 原生 SSTP（“VPN → SSTP + 自动检测”）**
-Windows 强制 EAP-MSCHAPv2，需要 pppd 的 EAP 插件（`pppd-eap-mschapv2`，来自 accel-ppp / eap-plugin 项目），而 Debian 13 仓库没有现成包，需要编译或用 accel-ppp（也无包，得源码编）。**结论：Windows 客户端建议改用 RouterOS/Linux 拨入，或直接换 WireGuard。**
+Windows 强制 EAP-MSCHAPv2，需要 pppd 的 EAP 插件（`pppd-eap-mschapv2`，来自 accel-ppp / eap-plugin 项目），而 Debian 13 仓库没有现成包，需要编译或用 accel-ppp（也无包，得源码编）。**结论：Windows 客户端建议改用 RouterOS/Linux 拨入，或直接换 WireGuard。**（换 accel-ppp 也不解决：它的认证模块里同样没有 EAP，见 §15.4 第 9 条）
 
 **D. IPv6 与 443 复用**
 * sstpd 0.7.x 的 `create_server` 默认 `AF_INET` → **只监听 IPv4**。对端只有 IPv6 时，需要前置反代做 v6→v4（`--proxy-protocol` 可保留真实源地址）或干脆用 nginx `stream` 四层转发。
@@ -608,3 +623,65 @@ PPP 三层隧道不会转发组播，ROS 2 默认的 DDS multicast discovery 在
 * 许可：**MIT**（见 `LICENSE`）。
 * 上游：服务端用的是 [sorz/sstp-server](https://github.com/sorz/sstp-server)（MIT，PyPI `sstp-server`），PPP/认证层用 Debian 自带 `ppp`。本仓库只包含安装/证书/自检/卸载脚本与文档，不含上游代码。
 * 反馈：Issue / PR 欢迎，尤其是「真实 RouterOS 版本 + `allow=` 参数差异」和「非 x86_64 架构的 wheel 可用性」两类信息。
+
+---
+
+## 15. accel-ppp 方案对比（同机实测，回答“为什么不干脆用 accel-ppp”）
+
+一句话结论：**accel-ppp 的优势是真的，但全部落在「规模」和「运维姿势」上；对「几条 RouterOS 隧道 + 443 出网 + 证书自动续期 + 机器不大」这个场景，sstpd 仍然是更省心的选择。** 下面所有数字都是把两套服务装进同一台 Debian 13 沙箱实测出来的（同一 TLS 套件、同一 MTU、同一 iperf3 用例），不是抄文档。
+
+### 15.1 吞吐 / CPU / 内存
+
+| 用例（同机对测，MTU 1400，TLS1.3-AES256-GCM） | sstpd 0.7.2 | accel-ppp 1.15.0 |
+|---|---|---|
+| 单会话 TCP C→S | **272 Mbit/s**（0.98 核） | 252 Mbit/s（0.85 核） |
+| 单会话 TCP 4 并发流 | 265 Mbit/s（不涨） | 255 Mbit/s（**也不涨**：一条会话固定由一个 worker 线程处理） |
+| 单会话 UDP 100 M | 100 Mbit/s / 0% 丢包（0.71 核） | 100 Mbit/s / 0% 丢包（0.45 核） |
+| **两条会话并发 TCP** | 151 + 148 = **299 Mbit/s**（1.03 核，全压在那一个 Python 线程上） | 198 + 198 = **396 Mbit/s**（1.05 核，摊到 4 个 worker 线程，单会话各 198） |
+| 空闲 20s（会话保持） | 0.01s CPU | 0.00s CPU |
+| 常驻内存 | 主进程 30 MB + 每会话 pppd ≈9.7 MB（2 条 ≈50 MB） | 单进程 10.9 MB（2 条会话，含 4 线程池） |
+| 服务端数据面进程 | sstpd（Python）+ 每会话 1 个 pppd（CPU≈0，内核 `ppp_async` 搬数据） | 只有 accel-pppd 自己（PPP/LCP/IPCP 全在进程内） |
+
+能直接抄走的两个结论：
+* **sstpd 天花板 = 1 个核，和机器核数无关**：两条会话合计只从 272 涨到 299 Mbit/s（+10%）。买更多 vCPU 不解决问题。
+* **accel-ppp 按会话横向扩展**：两条会话合计 396 Mbit/s（比它自己单会话 +53%），而且**每 bit 的 CPU 成本还低约 23%**（0.0027 vs 0.0034 核/Mbit，C 直连 OpenSSL vs Python/gevent 多一层拷贝）。会话再多还能继续吃核。
+* 注意：同机对测时客户端 `sstpc` 也吃掉一部分核，所以绝对值偏保守；但「单线程天花板 vs 按会话扩展」这个方向性结论不受影响。
+
+### 15.2 换证书不断线（最实在的差异，已实测）
+
+* **accel-ppp**：证书文件原地替换 → `accel-cmd reload`。实测现有会话 uptime 从 `00:05:40` **连续**走到 `00:05:43`（没重连、ping 0% 丢包），同时新建的 TLS 连接立刻拿到新 serial 的证书（`subject` 从 `CN=sstp.example.com` 变成 `O=Renewed Test, CN=sstp.example.com`）。原因：每个会话持有自己的 SSL 上下文，`reload` 只换 listener 的证书。
+* **sstpd**：`grep -rn 'signal' /opt/sstpd/lib/python3.13/site-packages/sstpd/*.py` **结果为空** —— 它不处理任何信号，证书只在启动时读一次。所以「自动续期」只能是「校验通过后 `try-restart`」，全部隧道断一次（RouterOS 数秒内自己重连）。本仓库 `deploy-cert.sh` + `sstpd-cert.path/timer` 做的就是这件事：链序/私钥匹配/未过期/SAN 全过才重启，起不来自动回滚上一版。
+
+### 15.3 accel-ppp 的其他真实优势（模块清单来自本机 `/usr/local/lib64/accel-ppp/`）
+
+* **多协议同机**：`libpptp` / `libpppoe` / `libl2tp` / `libsstp` / `libipoe` 一套进程全包，443 之外还能顺手提供 PPPoE/L2TP 接入。
+* **RADIUS 集中认证与计费**（`libradius`）、并发限制（`libconnlimit`）、**逐会话限速**（`libshaper`）。sstpd 完全没有 QoS 概念。
+* **IPv6**：`libippool` / `libipv6pool` / `libipv6_dhcp` / `libipv6_nd`，支持 PD 前缀下发；sstpd 0.7.x 只发 IPv4 地址、只听 IPv4。
+* **运维接口**（`accel-cmd`）：`show sessions` / `show stat`、**按接口名/用户名/IP 单点踢人**（`terminate ...`）、`reload`、`restart`、`shutdown soft`（排空式：先不接新会话，等老会话自然结束）。sstpd 只有 `systemctl restart`，或手工 `kill` 某个 pppd。
+* **上游活跃度**：官方仓库 <https://github.com/accel-ppp/accel-ppp>（C 语言，最新 tag `1.15.0`，最近一次推送 2026-12-23）。
+
+### 15.4 换过去要付的代价（这次全部亲手踩过，别当成“只是麻烦一点”）
+
+1. **Debian 13 没有包**：`apt-cache search accel-ppp` 为空。要 `git clone` + `cmake -DCMAKE_BUILD_TYPE=Release` 自编（依赖 `build-essential cmake libssl-dev libpcre2-dev`，4 核约 20 秒）。从此**每次安全更新都是你自己 `git pull && 重编 && restart` 的事**，而 sstpd 只是一条 `pip install -U sstp-server`。
+2. **`[sstp] accept=ssl` 漏写 → 静默走明文 HTTP**：客户端只看到 `HTTP/1.1 400`、TLS 握手直接 EOF，日志里不报错。
+3. **`[client-ip-range]` 缺省 = 拒绝所有连接**，而且此刻**一条日志都不打**；写 `0.0.0.0/0` 会把 iprange 模块 disable 并告警 “may cause kernel soft lockup”。
+4. **`[log] level` 缺省 0 = 全部丢弃**（连 error 都没有）：必须 `level=5`，或用 `log-file=` / `log-debug=` 才看得见逐会话协商轨迹。
+5. **命名地址池语法是 `172.16.2.10-172.16.2.200,sstp`（逗号，不是空格）**。写错就落进 `<default>` 池，于是 `[sstp] ip-pool=sstp` 报 `ppp: no free IPv4 address`，会话永远卡在 `start`。
+6. **`host-name=` 会同时校验 TLS SNI 和 HTTP `Host` 头**（大小写不敏感、去端口）：`sstpc` 拨 `sstp://host:4443` 会因 Host 不匹配被回 404 → `HTTP handshake with server failed`。RouterOS 会带正确 Host，但这是真实的互操作地雷。
+7. **`cert-hash-proto=sha256` 必须显式写**，否则客户端送 SSTP hash binding 时 `hash = bitmask & 0` → `invalid Hash Protocol` 直接 abort。好消息：hash 值由 accel-ppp 自己从 pem 计算（`ssl_set_cert_hashes()`），不用手工填。
+8. **PPPoSEQ 不在 Debian 主线内核**：`ppp-mode=auto` 在 Debian 内核上回落为 `SSL/TLS enabled, PROXY disabled, PPP mode ASYNC`（openpty + 用户态 HDLC 组帧）。要拿到 seqpacket 的效率，得编它自带的 `ppposeq.ko` 并挂 DKMS 跟内核升级重编 —— 又多一项自维护成本。
+9. **没有 EAP 认证模块**（编出来的模块集里不存在 `libauth_eap*.so`）：Windows 原生 SSTP 强制 EAP-MSCHAPv2，换到 accel-ppp 一样接不进来（§11-C 的结论不变）。
+10. **配置体系要重学**：`ip-up.d/ip-down.d` 靠 `pppd_compat` 模块兼容，但本仓库 `routes.map` 那套「按用户名注入站点回程路由」的逻辑得用 `[attr]` 或自建 ip-up.d 重写；另外它的地址分配模型和 pppd 相反（服务端接口 `local=网关 .1`、`peer=客户端地址`，且接口名由 `ifname=sstp%d` 决定、重命名发生在 IPCP 之后），排障时别按 pppd 的直觉找地址。
+
+### 15.5 判定：什么时候值得换
+
+出现下面任意一条，就把 accel-ppp 提上日程；否则维持本方案：
+
+* 并发会话进入**几十上百条**，或隧道内需要**持续 >300 Mbit/s**；
+* 需要 **RADIUS** 集中认证/计费，或**逐会话限速**；
+* 需要**隧道内 IPv6 前缀下发**，或同一台机器还要同时提供 PPTP/PPPoE/L2TP；
+* 运维上要求「改配置/换证书不踢会话」「只踢某一条会话」「排空式重启」。
+
+反过来提醒一句：如果你已经需要 300 Mbit/s 以上的吞吐，先问自己为什么不用 **WireGuard**（RouterOS v7.13+ 原生，内核态，UDP/443 也能穿透）。SSTP 的全部价值只在于「对端只能出 TCP/443」这一条 —— 不值得为了带宽去养一套自编译、自维护 DKMS 的 C 服务。
+
+**本仓库的选择：sstpd。** 它用一条 `pip install` 落地、由发行版的 pppd 承担 PPP/认证层（排障手段成熟）、证书路径手填因此和 acme.sh/certbot 天然对接、`deploy-cert.sh` 用「校验 + 回滚」把「必须重启才能换证」这个短板的风险降到最低。accel-ppp 更适合「多协议接入服务器」而不是「一两对站点的 SSTP 隧道」。
