@@ -1,0 +1,18 @@
+[Unit]
+Description=SSTP VPN server (accel-ppp)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# 确保 accel-ppp 日志目录存在
+ExecStartPre=/bin/mkdir -p /var/log/accel-ppp
+ExecStart=/usr/local/sbin/accel-pppd -c /etc/accel-ppp.conf
+# reload 走 accel-ppp 本机 CLI 通道（对应 accel-ppp.conf 的 [cli] tcp=127.0.0.1:2001）
+ExecReload=/usr/local/bin/accel-cmd -H 127.0.0.1 -p 2001 reload
+Restart=on-failure
+RestartSec=3
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target

@@ -1,12 +1,5 @@
 # 证书与私钥永远不入库
-/cert/
 *.pem
 *.key
 *.crt
 *.p12
-# 运行时/临时
-*.bak
-*.bak.*
-*.tmp
-*.log
-.DS_Store
