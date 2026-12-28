@@ -474,11 +474,14 @@ nft list table inet sstpd                 # 4. 规则是否加载
 
 ---
 
-## 11. 证书维护
+## 11. 证书维护（配置好证书后直接重启即可）
+
+> 不需要任何证书部署脚本：证书路径/文件配置好后，直接 `systemctl restart sstpd` 生效
+> （sstpd 只在启动时读证书）。
 
 - **自签 → 正式证书**：把正式 `fullchain.pem` + `privkey.key` 覆盖到 `/etc/sstpd/certs/`，
-  确认 `sstpd.ini` 里路径一致，然后 `systemctl restart sstpd`。
-- **到期续期**：续期后同样覆盖文件 + `systemctl restart sstpd`（sstpd 只在启动时读证书）。
+  确认 `sstpd.ini` 里 `pem_cert`/`pem_key` 路径一致，然后 `systemctl restart sstpd`。
+- **到期续期**：续期后同样覆盖文件 + `systemctl restart sstpd`。
 - **RouterOS 开证书校验**：先配 NTP 对时，上传 CA 链，然后
   `/interface sstp-client set [find name=sstp-deb] verify-server-certificate=yes ca-certificate=你的CA`；
   要求 `connect-to` 的主机名在证书 SAN 里，fullchain 含中间证书。
