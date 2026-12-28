@@ -365,19 +365,35 @@ journalctl -u sstpd -f                  # 看实时日志
 
 ---
 
-## 7. systemd 日常管理
+## 7. systemd 管理 sstpd（启动 / 停止 / 重启 / 重载 / 状态）
+
+配置文件固定为 `/etc/sstpd/sstpd.ini`，服务由 systemd 管理：主服务 `sstpd.service`，防火墙 `sstpd-firewall.service`。
+
+| 操作 | 命令 |
+|---|---|
+| 启动 | `systemctl start sstpd` |
+| 停止 | `systemctl stop sstpd` |
+| 重启 | `systemctl restart sstpd` |
+| 重载 | sstpd 无热重载，统一用重启（见下） |
+| 状态 | `systemctl status sstpd` |
+| 开机自启 | `systemctl enable sstpd sstpd-firewall` |
+| 日志 | `journalctl -u sstpd -f` |
 
 ```bash
-systemctl status sstpd sstpd-firewall       # 看状态
-systemctl restart sstpd                     # 改完配置后重启主服务
-systemctl restart sstpd-firewall            # 改完 nft 规则后重载防火墙
-systemctl enable sstpd sstpd-firewall       # 开机自启
-systemctl stop sstpd                        # 停止
-journalctl -u sstpd -n 100 --no-pager       # 看最近日志
-journalctl -u sstpd -f                      # 跟随日志
+systemctl start sstpd                      # 启动
+systemctl stop sstpd                       # 停止
+systemctl restart sstpd                    # 重启（改配置后生效）
+systemctl status sstpd sstpd-firewall      # 看状态
+systemctl enable sstpd sstpd-firewall      # 开机自启
+systemctl restart sstpd-firewall           # 单独重载 nft 防火墙规则
+journalctl -u sstpd -n 100 --no-pager      # 最近日志
+journalctl -u sstpd -f                     # 跟随日志
 ```
 
-> 新增 unit 文件后要先 `systemctl daemon-reload`，再 `enable --now`。
+> **关于「重载」**：sstpd 不处理 SIGHUP，证书和 `sstpd.ini` 只在启动时读一次，因此没有真正的热重载。
+> 改配置后一律 `systemctl restart sstpd`，不要依赖 `systemctl reload sstpd`。
+> 防火墙规则改动用 `systemctl restart sstpd-firewall` 生效。
+> 新增/修改 unit 文件后要先 `systemctl daemon-reload`，再 `enable --now`。
 
 ---
 
