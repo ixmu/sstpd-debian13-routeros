@@ -1,0 +1,32 @@
+#!/bin/sh
+# =============================================================================
+#  accel-ppp pppd_compat ip-up 钩子：隧道建立时注入站点回程路由
+#
+#  accel-ppp 已在 /etc/sstpd/sstpd.ini 的 [pppd-compat] 里配置
+#    ip-up=/etc/ppp/ip-up  （Debian 包装脚本，会 run-parts 本目录）
+#
+#  服务端收到 pppd_compat 转来的参数（已实测，accel-ppp 1.15.0）:
+#    $1=接口(sstpN) $2=tty(none) $3=速率(0) $4=本端IP $5=对端IP $6=ipparam(对端IP)
+#  环境变量: PEERNAME=用户名, PPP_IFACE, PPP_REMOTE, PPP_LOCAL, PPP_TTY, ...
+# =============================================================================
+MAP=/etc/sstpd/routes.map
+[ -r "$MAP" ] || exit 0
+
+IFACE="${PPP_IFACE:-$1}"
+REMOTE="${PPP_REMOTE:-$5}"
+PEER="${PEERNAME:-}"
+
+[ -n "$PEER" ] && [ -n "$IFACE" ] && [ -n "$REMOTE" ] || exit 0
+case "$IFACE" in sstp*) ;; *) exit 0 ;; esac
+
+grep -vE '^[[:space:]]*#|^[[:space:]]*$' "$MAP" | while IFS= read -r pair; do
+    u=${pair%%=*}
+    nets=${pair#*=}
+    [ "$u" = "$PEER" ] || continue
+    for n in $(printf '%s' "$nets" | tr ',' ' '); do
+        ip route replace "$n" via "$REMOTE" dev "$IFACE" 2>/dev/null \
+            || logger -t sstpd-route "route replace failed: $n via $REMOTE dev $IFACE"
+        nft add element inet sstpd site_nets "{ $n }" 2>/dev/null || true
+    done
+done
+exit 0

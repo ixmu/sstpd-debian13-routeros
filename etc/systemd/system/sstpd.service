@@ -1,0 +1,20 @@
+[Unit]
+Description=SSTP VPN server (accel-ppp)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# 启动前：确保日志/运行目录存在，加载防火墙，开启 IP 转发
+ExecStartPre=/bin/mkdir -p /var/log/accel-ppp /var/lib/accel-ppp
+ExecStartPre=/usr/sbin/nft -f /etc/sstpd/sstpd.nft
+ExecStartPre=/usr/sbin/sysctl -q net.ipv4.ip_forward=1
+ExecStart=/usr/local/sbin/accel-pppd -c /etc/sstpd/sstpd.ini
+# reload：让 accel-ppp 重读 /etc/sstpd/sstpd.ini（通过本机 CLI 通道）
+ExecReload=/usr/local/bin/accel-cmd -H 127.0.0.1 -p 2001 reload
+Restart=on-failure
+RestartSec=3
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target

@@ -1,35 +1,35 @@
 # =============================================================================
-#  RouterOS v7  SSTP 客户端  ->  Debian 13 sstpd  接入脚本
-#  配合 install-sstpd.sh（隧道网段默认 172.16.2.0/24，服务端 172.16.2.1）
+#  RouterOS v7  SSTP 客户端  ->  accel-ppp SSTP 服务端（Debian 13）
+#  隧道网段默认 172.16.2.0/24，服务端网关 172.16.2.1
 #
 #  用法（任选其一）
 #    A) WinBox/WebFig: Files 里上传本文件，然后在 Terminal 执行
 #         /import file-name=routeros-sstp-client.rsc
-#    B) System -> Scripts -> 新建 -> 把内容粘进去 -> Run（推荐：可以先改参数再跑）
+#    B) System -> Scripts -> 新建 -> 把内容粘进去 -> Run（推荐：先改参数再跑）
 #
-#  RouterOS 的参数名在不同大版本里略有差异。若报 "unknown parameter"，
+#  RouterOS 参数名在不同大版本里略有差异。若报 "unknown parameter"，
 #  先执行 /interface sstp-client set [find name=sstp-deb] ?   查看本版本支持的参数，
-#  删掉本脚本里不认识的那几个即可（allow / mtu / mru 是最常见的差异点）。
+#  删掉/修改本脚本里不认识的那几个即可（认证限制和 MTU 是最常见的差异点）。
 # =============================================================================
 
 # ---------- 0. 只改这 8 行 ----------
 :local server "sstp.example.com"
 :local port 443
 :local user "ros1"
-:local pass "Passw0rdA"
+:local pass "ChangeMe123"
 :local ifname "sstp-deb"
 :local vpnnet "172.16.2.0/24"
 :local siteA "10.0.0.0/24"
 :local lanlist "LAN"
 
 # ---------- 1. 建 SSTP 客户端接口 ----------
-# 服务端只接受 MS-CHAPv2（Debian 的 ppp 包没有 EAP 插件），所以优先带 allow=mschap2；
-# 老版本没有 allow 参数时，第二条命令兜底（RouterOS SSTP 客户端默认就用 MS-CHAPv2）。
-:do {
-/interface sstp-client add name=$ifname comment="Debian sstpd" connect-to=$server port=$port user=$user password=$pass domain="" allow=mschap2 use-ssl=yes verify-server-certificate=no peer-certificate-required=no add-default-route=no use-peer-dns=yes mtu=1400 mru=1400 disabled=no
-} on-error={
-/interface sstp-client add name=$ifname comment="Debian sstpd" connect-to=$server port=$port user=$user password=$pass domain="" use-ssl=yes verify-server-certificate=no peer-certificate-required=no add-default-route=no use-peer-dns=yes mtu=1400 mru=1400 disabled=no
-}
+# SSTP 本身就是 TLS over TCP；自签证书阶段先关证书校验。
+# 服务端只接受 MS-CHAPv2，RouterOS SSTP 客户端默认就支持 MS-CHAPv2，无需额外设置。
+/interface sstp-client add name=$ifname comment="accel-ppp sstp" connect-to=$server port=$port user=$user password=$pass verify-server-certificate=no add-default-route=no use-peer-dns=yes max-mtu=1400 disabled=no
+
+# 若你的版本支持认证协议限制（先执行 /interface sstp-client set [find name=$ifname] ? 查看参数名），
+# 可显式只允许 MS-CHAPv2（不同版本参数名可能是 authentication-protocols 或 allow）：
+#/interface sstp-client set [find name=$ifname] authentication-protocols=mschap2
 
 # ---------- 2. 让防火墙接受隧道来包 ----------
 # RouterOS 默认配置里有 "input/forward from not-LAN 接口 drop" 的规则，
@@ -68,9 +68,9 @@
 
 # ---------- 6. 证书严格校验（想用域名的正式证书校验时再打开） ----------
 # 6.1 把签发链（CA，不含私钥）上传到 /files，例如 ca-chain.pem
-# 6.2 导入并启用校验：
+# 6.2 导入并启用校验（选择 CA 的参数名因版本而异，用 ? 查看，常见 certificate / ca-certificate）：
 #/certificate import file-name=ca-chain.pem name=sstp-ca password=""
-#/interface sstp-client set [find name=$ifname] verify-server-certificate=yes ca-certificate=sstp-ca
+#/interface sstp-client set [find name=$ifname] verify-server-certificate=yes
 #     要求：/system clock 时间正确（配 NTP），connect-to 用的主机名在证书 SAN 里，
 #     服务端 fullchain 里含中间证书。否则先保持 verify-server-certificate=no。
 

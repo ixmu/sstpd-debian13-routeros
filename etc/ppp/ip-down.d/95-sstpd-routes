@@ -1,0 +1,24 @@
+#!/bin/sh
+# =============================================================================
+#  与 ip-up.d/95-sstpd-routes 对称：隧道断开时回收回程路由 / site_nets 元素
+# =============================================================================
+MAP=/etc/sstpd/routes.map
+[ -r "$MAP" ] || exit 0
+
+IFACE="${PPP_IFACE:-$1}"
+REMOTE="${PPP_REMOTE:-$5}"
+PEER="${PEERNAME:-}"
+
+[ -n "$PEER" ] && [ -n "$REMOTE" ] || exit 0
+case "$IFACE" in sstp*) ;; *) exit 0 ;; esac
+
+grep -vE '^[[:space:]]*#|^[[:space:]]*$' "$MAP" | while IFS= read -r pair; do
+    u=${pair%%=*}
+    nets=${pair#*=}
+    [ "$u" = "$PEER" ] || continue
+    for n in $(printf '%s' "$nets" | tr ',' ' '); do
+        ip route del "$n" via "$REMOTE" 2>/dev/null
+        nft delete element inet sstpd site_nets "{ $n }" 2>/dev/null || true
+    done
+done
+exit 0
