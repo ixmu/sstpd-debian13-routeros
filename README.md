@@ -197,6 +197,45 @@ systemctl reload  sstpd    # 热重载配置（IP 池/账号等常规变更用�
 - `add-sni=no` 对应服务端 `[sstp] host-name` 保持注释。如果服务端启用了 `host-name`
   做 SNI 校验，RouterOS 这里要改成 `add-sni=yes`。
 
+### 4.1 可选：开启 RouterOS 的服务端证书校验
+
+当前可拨通的配置里 `verify-server-certificate=no` 是关键项。之所以设置成 `yes` 会失败，
+通常是因为 RouterOS 无法验证服务端证书链，而不是 accel-ppp 的 SSL 配置问题。
+
+如果要开启证书校验，需要同时满足：
+
+1. 服务端证书 SAN 必须包含 RouterOS 的 `connect-to` 域名：
+
+   ```bash
+   openssl x509 -in /etc/ssl/sstp/fullchain.pem -noout -ext subjectAltName
+   ```
+
+   输出里应包含 `DNS:sstp-jp.ixmu.eu.org` 或 `DNS:*.ixmu.eu.org`。
+
+2. 把服务端证书链的 CA 导入 RouterOS，并设为 `trusted=yes`。
+
+   以 Let's Encrypt 为例：从证书提供方下载根 CA（例如 `ISRG Root X1`），上传到
+   RouterOS 的 Files，然后执行：
+
+   ```routeros
+   /certificate import file-name=ISRG-Root-X1.pem passphrase=""
+   /certificate set [find name~"ISRG"] trusted=yes
+   ```
+
+   自签证书或私有 CA 也同理：导入签发证书的 CA 证书并设为 trusted。
+
+3. 在 SSTP 客户端开启校验：
+
+   ```routeros
+   /interface sstp-client set [find name=sstp-to-jp] \
+       verify-server-certificate=yes \
+       verify-server-address-from-certificate=yes
+   ```
+
+> 安全提示：`verify-server-certificate=no` 会关闭服务端证书校验，适合内网或临时测试；
+> 公网长期使用建议按本节开启校验。开启后如果又出现
+> `sstp: read: Input/output error`，先检查 RouterOS 的 CA 是否已导入并 trusted。
+
 ---
 
 ## 5. 站点回程路由（两端内网互通的必需项）
