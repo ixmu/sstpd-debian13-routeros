@@ -78,6 +78,7 @@ sudo install -m 600 privkey.key   /etc/ssl/sstp/privkey.key      # 私钥
 
 - `fullchain.pem` 顺序：**服务器证书在前**，中间 CA 依次在后。
 - 自签证书也可用；RouterOS 端先保持 `verify-server-certificate=no`。
+- 证书类型建议使用 **RSA-2048**；ECC/ECDSA 证书可能导致 RouterOS 的 SSTP 握手失败。
 - **证书配好后直接 `systemctl restart sstpd` 生效**，本项目没有证书部署脚本，也没有自动续期。
 
 ### 3.4 修改配置
@@ -155,12 +156,14 @@ systemctl reload  sstpd    # 热重载配置（IP 池/账号等常规变更用�
 ```
 /interface sstp-client add \
   name=sstp-ros \
-  connect-to=<服务端公网IP或域名> \
+  connect-to=<服务端公网IP或域名>:443 \
   user=ros1 \
   password=ChangeMe123 \
   profile=default-encryption \
   authentication=mschap2 \
+  tls-version=only-1.2 \
   verify-server-certificate=no \
+  verify-server-address-from-certificate=no \
   disabled=no
 ```
 
@@ -223,6 +226,7 @@ tail -f /var/log/accel-ppp/accel-ppp.log /var/log/accel-ppp/error.log
 | 证书路径/私钥错误 | 检查 `ssl-pemfile` / `ssl-keyfile` 路径与权限，改完 `restart` |
 | 按 IP 拨号但 TLS 失败 | 保持 `[sstp] host-name` 注释（默认已注释） |
 | RouterOS 自签证书拨号失败 | 客户端 `verify-server-certificate=no` |
+| 日志反复 `sstp: started` 后 `sstp: read: Input/output error` | TLS 握手失败，未进入 PPP：先给 RouterOS 加 `tls-version=only-1.2` 和 `verify-server-address-from-certificate=no`；确认证书是 RSA-2048，并看 `journalctl -u sstpd -n 100` 有无证书错误 |
 | 能拨上但站点不通 | 检查 `net.ipv4.ip_forward=1`、两端路由、服务端回程路由 |
 | 改账号后想立即生效 | `systemctl reload sstpd`（或重新拨号；已建隧道不受影响） |
 
