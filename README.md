@@ -160,14 +160,17 @@ systemctl reload  sstpd    # 热重载配置（IP 池/账号等常规变更用�
 
 ```
 /interface sstp-client add \
-  name=sstp-ros \
+  name=sstp-to-jp \
   connect-to=<服务端公网IP或域名> \
-  port=443 \
+  port=8443 \
   user=ros1 \
   password=ChangeMe123 \
   profile=default-encryption \
-  authentication=mschap2 \
+  authentication=mschap1,mschap2 \
   tls-version=only-1.2 \
+  ciphers=aes256-sha,aes256-gcm-sha384 \
+  pfs=no \
+  add-sni=no \
   verify-server-certificate=no \
   verify-server-address-from-certificate=no \
   disabled=no
@@ -189,6 +192,10 @@ systemctl reload  sstpd    # 热重载配置（IP 池/账号等常规变更用�
   的 `connect-to` 域名。否则 TLS 握手会在证书校验阶段失败，日志表现为
   `sstp: read: Input/output error`。
 - `authentication` 可选 `mschap1` / `mschap2` / `pap` / `chap`，需与服务端启用的认证模块匹配（默认均已启用）。
+- 上面的 `ciphers=aes256-sha,aes256-gcm-sha384` + `pfs=no` 是已实测可用的 RouterOS
+  组合，与本仓库的 `ssl-ciphers` 兼容。
+- `add-sni=no` 对应服务端 `[sstp] host-name` 保持注释。如果服务端启用了 `host-name`
+  做 SNI 校验，RouterOS 这里要改成 `add-sni=yes`。
 
 ---
 
