@@ -217,15 +217,27 @@ systemctl reload  sstpd    # 热重载配置（IP 池/账号等常规变更用�
 
 2. 把服务端证书链的 CA 导入 RouterOS，并设为 `trusted=yes`。
 
-   以 Let's Encrypt 为例：从证书提供方下载根 CA（例如 `ISRG Root X1`），上传到
-   RouterOS 的 Files，然后执行：
+   RouterOS 默认不信任 LiteSSL 等非内置 CA，所以你的证书颁发机构是
+   `LiteSSL RSA CA 2025` 时，必须把该 CA 证书导入 RouterOS。
 
-   ```routeros
-   /certificate import file-name=ISRG-Root-X1.pem passphrase=""
-   /certificate set [find name~"ISRG"] trusted=yes
+   在 Debian 服务端提取服务端证书链里的 CA（跳过第一张叶子证书）：
+
+   ```bash
+   openssl s_client -connect 127.0.0.1:8443 -showcerts </dev/null 2>/dev/null \
+     | awk '/BEGIN CERT/{n++} n>1{print}' > /tmp/litessl-ca-chain.pem
    ```
 
-   自签证书或私有 CA 也同理：导入签发证书的 CA 证书并设为 trusted。
+   把 `/tmp/litessl-ca-chain.pem` 上传到 RouterOS Files。如果里面包含多张 CA，
+   建议在 RouterOS 中逐个导入；导入后把根 CA 设为 trusted：
+
+   ```routeros
+   /certificate import file-name=litessl-ca-chain.pem passphrase=""
+   /certificate print
+   /certificate set [find name~"LiteSSL"] trusted=yes
+   ```
+
+   如果是 Let's Encrypt，则导入 `ISRG Root X1`，命令同理：
+   `/certificate set [find name~"ISRG"] trusted=yes`。
 
 3. 在 SSTP 客户端开启校验：
 
