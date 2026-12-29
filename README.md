@@ -212,6 +212,9 @@ systemctl reload  sstpd    # 热重载配置（IP 池/账号等常规变更用�
 
    输出里应包含 `DNS:sstp-jp.ixmu.eu.org` 或 `DNS:*.ixmu.eu.org`。
 
+   > 证书路径必须和 `/etc/accel-ppp.conf` 中 `ssl-pemfile` 指向的文件一致。
+   > 如果实际路径是 `/etc/ssl/dnsmgr/ixmu.eu.org.crt.pem`，就检查那个文件。
+
 2. 把服务端证书链的 CA 导入 RouterOS，并设为 `trusted=yes`。
 
    以 Let's Encrypt 为例：从证书提供方下载根 CA（例如 `ISRG Root X1`），上传到
