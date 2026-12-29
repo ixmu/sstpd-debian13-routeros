@@ -175,7 +175,7 @@ systemctl reload  sstpd    # 热重载配置（IP 池/账号等常规变更用�
 ```
 
 - 自签证书保持 `verify-server-certificate=no`；用正式证书且 `connect-to` 为域名时，可改为 `yes`。
-- `authentication` 可选 `mschap2` / `pap` / `chap`，需与服务端启用的认证模块匹配（默认三者都启用）。
+- `authentication` 可选 `mschap1` / `mschap2` / `pap` / `chap`，需与服务端启用的认证模块匹配（默认均已启用）。
 
 ---
 
@@ -234,7 +234,7 @@ tail -f /var/log/accel-ppp/accel-ppp.log /var/log/accel-ppp/error.log
 
 ## 7. 说明与限制
 
-- **协议**：SSTP = PPP over TLS over TCP；认证默认启用 MS-CHAPv2 / CHAP-MD5 / PAP。
+- **协议**：SSTP = PPP over TLS over TCP；认证默认启用 MS-CHAPv1 / MS-CHAPv2 / CHAP-MD5 / PAP。
 - **不支持 Windows 原生 SSTP**：Windows 客户端强制 EAP-MSCHAPv2，本配置未启用 EAP 模块。
 - **无证书自动续期**：证书更新后手动覆盖文件，然后 `systemctl restart sstpd`。
 - **无部署/卸载脚本**：部署就是「编译 + 复制 3 个文件 + 改配置 + 开转发」。
