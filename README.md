@@ -161,7 +161,8 @@ systemctl reload  sstpd    # 热重载配置（IP 池/账号等常规变更用�
 ```
 /interface sstp-client add \
   name=sstp-ros \
-  connect-to=<服务端公网IP或域名>:443 \
+  connect-to=<服务端公网IP或域名> \
+  port=443 \
   user=ros1 \
   password=ChangeMe123 \
   profile=default-encryption \
@@ -172,6 +173,9 @@ systemctl reload  sstpd    # 热重载配置（IP 池/账号等常规变更用�
   disabled=no
 ```
 
+> **重要**：RouterOS 的 `port` 才是 SSTP 端口；`proxy-port` 是 HTTP 代理端口，不是
+> SSTP 端口。如果你改成了 `8443`，应设置 `port=8443`，**不要设置 `proxy-port=8443`**。
+
 隧道网段与站点路由：
 
 ```
@@ -179,7 +183,11 @@ systemctl reload  sstpd    # 热重载配置（IP 池/账号等常规变更用�
 /ip route add dst-address=<服务端内网网段> gateway=sstp-ros comment="sstp to server-lan"
 ```
 
-- 自签证书保持 `verify-server-certificate=no`；用正式证书且 `connect-to` 为域名时，可改为 `yes`。
+- 首次部署建议保持 `verify-server-certificate=no` 和 `verify-server-address-from-certificate=no`，
+  先确认能拨通；之后再按需要开启证书校验。
+- 如果要用正式证书并开启 `verify-server-certificate=yes`，证书 SAN 必须包含 RouterOS
+  的 `connect-to` 域名。否则 TLS 握手会在证书校验阶段失败，日志表现为
+  `sstp: read: Input/output error`。
 - `authentication` 可选 `mschap1` / `mschap2` / `pap` / `chap`，需与服务端启用的认证模块匹配（默认均已启用）。
 
 ---
@@ -230,8 +238,9 @@ tail -f /var/log/accel-ppp/accel-ppp.log /var/log/accel-ppp/error.log
 | 端口被占用 | 改 `[sstp] port` 为 `4443` 等，`systemctl restart sstpd` |
 | 证书路径/私钥错误 | 检查 `ssl-pemfile` / `ssl-keyfile` 路径与权限，改完 `restart` |
 | 按 IP 拨号但 TLS 失败 | 保持 `[sstp] host-name` 注释（默认已注释） |
-| RouterOS 自签证书拨号失败 | 客户端 `verify-server-certificate=no` |
-| 日志反复 `sstp: started` 后 `sstp: read: Input/output error` | TLS 握手失败，未进入 PPP：先给 RouterOS 加 `tls-version=only-1.2` 和 `verify-server-address-from-certificate=no`；确认证书是 RSA-2048（`openssl x509 ... -text` 看到 ECDSA 就换 RSA），并看 `journalctl -u sstpd -n 100` 有无证书错误 |
+| RouterOS 自签证书/证书校验拨号失败 | 客户端 `verify-server-certificate=no`，并同时设 `verify-server-address-from-certificate=no` |
+| RouterOS 拨号时把 `proxy-port` 当端口用 | `proxy-port` 是 HTTP 代理端口；改 SSTP 端口只改 `port`，`proxy-port` 保持 `0` 或清空 |
+| 日志反复 `sstp: started` 后 `sstp: read: Input/output error` | TLS 握手失败，未进入 PPP：先确认 RouterOS 为 `tls-version=only-1.2`，关闭 `verify-server-certificate=no` / `verify-server-address-from-certificate=no`，并清空 `proxy-port`；再确认证书 SAN 包含 `connect-to` 域名。用 `openssl s_client -tls1_2 -cipher 'AES256-SHA:AES256-GCM-SHA384'` 测试服务端 TLS 1.2 套件 |
 | 能拨上但站点不通 | 检查 `net.ipv4.ip_forward=1`、两端路由、服务端回程路由 |
 | 改账号后想立即生效 | `systemctl reload sstpd`（或重新拨号；已建隧道不受影响） |
 
