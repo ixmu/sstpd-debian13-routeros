@@ -1,316 +1,173 @@
-# accel-ppp SSTP 服务端 · Debian 13 手动部署
+# Debian 13 + RouterOS：SSTP 站点互联
 
-把 [accel-ppp](https://github.com/accel-ppp/accel-ppp) 装到一台 **Debian 13（trixie）** 机器上，
-作为 SSTP VPN 服务端，供 **RouterOS（MikroTik）** 通过 TCP + TLS(SSL) 拨入，做站点间组网
-（例如「国外端 ↔ 国内端」）。
+在 Debian 13 上用 accel-ppp 提供 SSTP 服务，让 MikroTik RouterOS 通过 **TCP/443 + TLS** 拨入。本文配置 IPv4 隧道和可选的站点路由；不包含一键安装、证书签发或续期脚本。
 
-本项目是**手动部署**方案：**端口 / SSL 证书 / 隧道网段 / 用户名 / 密码**这 5 项都显式写在
-配置文件里；之后所有调整都是「改配置文件 + `systemctl`」。没有一键安装脚本、没有证书
-自动续期、也没有 `sstpd-deploy-cert` 之类辅助脚本。证书配好后直接 `systemctl restart sstpd` 生效。
+| 文件 | 用途 |
+| --- | --- |
+| [`accel-ppp.conf`](accel-ppp.conf) | 服务端配置，部署到 `/etc/accel-ppp.conf` |
+| [`chap-secrets.example`](chap-secrets.example) | 不含可用账号的模板，部署到 `/etc/ppp/chap-secrets` |
+| [`sstpd.service`](sstpd.service) | systemd 单元；管理 CLI 默认关闭 |
+| [`patches/sstp-fail-closed.patch`](patches/sstp-fail-closed.patch) | TLS 初始化或 SSTP 监听失败时退出，不回退到明文，也不留下空跑的服务进程 |
 
----
+默认隧道网关 `172.16.2.1`，动态客户端池 `172.16.2.10–172.16.2.200`，配置文件中按 accel-ppp 格式写为 `172.16.2.10-200`。Debian 接口名为 `sstp%d`，认证只启用 **MS-CHAPv2**。隧道地址段应避开两端 LAN 和现有 VPN 网段。
 
-## 1. 本仓库内容（只保留必要文件）
+> **从旧版升级：** 先备份现有配置，按本文重编译并安装带补丁的 accel-ppp，合并配置而不是直接覆盖。保留已有账号、证书路径和自定义端口，删除旧 `[cli]` 监听配置；更新 unit 后安排维护窗口重启。旧版曾提交过 `chap-secrets`，删除该文件不会清除 Git 历史；用过历史示例口令的站点应更换两端密码。
 
-| 仓库文件 | 部署到 | 权限 | 作用 |
-|---|---|---|---|
-| `accel-ppp.conf` | `/etc/accel-ppp.conf` | `640` | accel-ppp 原生配置：端口 / 证书 / 网段 / 日志 / CLI |
-| `chap-secrets` | `/etc/ppp/chap-secrets` | `600` | 拨号账号（用户名 / 密码） |
-| `sstpd.service` | `/etc/systemd/system/sstpd.service` | `644` | systemd 单元：启动 / 停止 / 重启 / 重载 |
-| `README.md` | — | — | 本说明 |
+## 1. 编译服务端
 
-> 仓库不包含证书文件（`.gitignore` 已排除 `*.pem` / `*.key`）。证书由你手动放到服务端。
-
----
-
-## 2. 部署前确定 5 项配置
-
-| # | 配置项 | 写在哪里 | 默认 / 示例 |
-|---|---|---|---|
-| 1 | 端口 | `accel-ppp.conf` 的 `[sstp] port` | `443`（被占用可改 `4443`） |
-| 2 | SSL 证书 | `accel-ppp.conf` 的 `[sstp] ssl-pemfile` / `ssl-keyfile` | `/etc/ssl/sstp/fullchain.pem` + `privkey.key` |
-| 3 | 隧道网段 | `accel-ppp.conf` 的 `[ip-pool]`（可选：`[client-ip-range]` 限制拨入源） | 服务端 `172.16.2.1`，客户端池 `172.16.2.10-200`；拨入源默认 `0.0.0.0/0` |
-| 4 | 用户名 | `chap-secrets` 第 1 列 | `ros1` |
-| 5 | 密码 | `chap-secrets` 第 3 列 | `ChangeMe123`（**务必改掉**） |
-
-隧道网段必须选一段**和两端已有内网都不重叠**的私有网段。
-
----
-
-## 3. 服务端部署步骤
-
-以下命令都在 **Debian 13 远端机器（服务端）** 上执行。先把本仓库放到服务端，例如 `/root/sstp`。
-
-### 3.1 编译安装 accel-ppp
+在 Debian 13 上进入**本仓库根目录**执行下列命令。使用固定的上游提交，以便补丁和配置行为可复核。仅安装原版 accel-ppp 或只更新配置，不会修复 TLS 初始化失败时的明文回退。
 
 ```bash
 sudo apt-get update
-sudo apt-get install -y build-essential cmake pkg-config git libssl-dev libpcre2-dev
+sudo apt-get install -y build-essential cmake git libssl-dev libpcre2-dev openssl
 
-git clone --depth 1 https://github.com/accel-ppp/accel-ppp.git ~/accel-ppp
-cd ~/accel-ppp
-mkdir -p build && cd build
-cmake -DCMAKE_INSTALL_PREFIX=/usr/local -DCMAKE_BUILD_TYPE=Release ..
-make -j"$(nproc)"
-sudo make install
-
-/usr/local/sbin/accel-pppd --version   # 应显示 accel-ppp 1.15.0（或更新）
+src="$(mktemp -d)"
+git -C "$src" init
+git -C "$src" fetch --depth=1 https://github.com/accel-ppp/accel-ppp.git ed9dd3a9c17cb300444f5038d3d2196a38f90c0f
+git -C "$src" checkout --detach FETCH_HEAD
+git -C "$src" apply "$PWD/patches/sstp-fail-closed.patch"
+cmake -S "$src" -B "$src/build" -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/usr/local
+cmake --build "$src/build" --parallel "$(nproc)"
+sudo cmake --install "$src/build"
+/usr/local/sbin/accel-pppd --version
 ```
 
-### 3.2 放置配置文件
+服务使用内核自带的 PPP，不需要编译 `ppposeq`。确认宿主机支持 PPP，并能访问 `/dev/ppp`。Debian 标准内核通常可用 `sudo modprobe ppp_generic` 和 `sudo modprobe ppp_async` 加载模块；容器部署还需由宿主机提供 PPP 设备和网络权限。
+
+## 2. 配置账号和证书
+
+以下为**首次部署**命令；已有配置请备份后手动合并。账号安装命令不会覆盖已存在的账号文件。
 
 ```bash
-cd /root/sstp
-sudo install -D -m 640 accel-ppp.conf /etc/accel-ppp.conf
-sudo install -D -m 600 chap-secrets   /etc/ppp/chap-secrets
-sudo install -D -m 644 sstpd.service  /etc/systemd/system/sstpd.service
+sudo install -m 0640 accel-ppp.conf /etc/accel-ppp.conf
+sudo install -m 0644 sstpd.service /etc/systemd/system/sstpd.service
+if ! sudo test -e /etc/ppp/chap-secrets; then
+  sudo install -D -m 0600 chap-secrets.example /etc/ppp/chap-secrets
+fi
+sudo chown root:root /etc/ppp/chap-secrets
+sudo chmod 0600 /etc/ppp/chap-secrets
+sudoedit /etc/ppp/chap-secrets
 ```
 
-### 3.3 放置证书
+每台路由器使用独立账号和强随机密码，例如可用 `openssl rand -hex 24` 生成密码。下面的口令是占位符，请勿直接使用。第二列填 `*`，第四列填 `*` 从动态池分配，或填唯一的固定客户端 IPv4（例如 `172.16.2.201`，在默认动态池之外）。更换隧道网段时，同时更新 `[chap-secrets]` 与 `[ip-pool]` 的 `gw-ip-address`、固定地址和相关路由。
 
-把你的证书/私钥放到 `accel-ppp.conf` 里写的路径（下面按默认路径示例）：
+```text
+"router1"  *  "替换为强随机密码"  172.16.2.201
+```
+
+准备 PEM 格式的 **RSA 服务端证书链**（叶证书在前，中间证书在后）及匹配的无口令私钥。TLS 1.2 示例使用 RSA 套件，不能用只有 ECDSA 公钥的证书代替。域名 `vpn.example.com` 要解析到服务端，且出现在证书的 SAN 中。
 
 ```bash
-sudo mkdir -p /etc/ssl/sstp
-sudo install -m 644 fullchain.pem /etc/ssl/sstp/fullchain.pem   # 证书链（含中间证书）
-sudo install -m 600 privkey.key   /etc/ssl/sstp/privkey.key      # 私钥
+sudo install -d -m 0755 /etc/ssl/sstp
+sudo install -m 0644 /path/to/fullchain.pem /etc/ssl/sstp/fullchain.pem
+sudo install -m 0600 /path/to/privkey.key /etc/ssl/sstp/privkey.key
 ```
 
-- `fullchain.pem` 顺序：**服务器证书在前**，中间 CA 依次在后。
-- 自签证书也可用；RouterOS 端先保持 `verify-server-certificate=no`。
-- 证书类型建议使用 **RSA-2048**；ECC/ECDSA 证书可能导致 RouterOS 的 SSTP 握手失败。
-  检查证书类型：
-  ```bash
-  openssl x509 -in /etc/ssl/sstp/fullchain.pem -noout -text | grep -E 'Public Key Algorithm|Signature Algorithm'
-  ```
-  若看到 `ecdsa` / `id-ecPublicKey`，请换成 RSA 证书后再重启。
-- **证书配好后直接 `systemctl restart sstpd` 生效**，本项目没有证书部署脚本，也没有自动续期。
+若使用其他路径，修改 `[sstp]` 的 `ssl-pemfile` 和 `ssl-keyfile`。不要提交真实账号文件或私钥。
 
-### 3.4 修改配置
+## 3. 放行端口并启动
 
-编辑 `/etc/accel-ppp.conf`，按第 2 节的表改：
-
-```ini
-[sstp]
-port=443
-ssl-pemfile=/etc/ssl/sstp/fullchain.pem
-ssl-keyfile=/etc/ssl/sstp/privkey.key
-
-[ip-pool]
-gw-ip-address=172.16.2.1
-172.16.2.10-172.16.2.200,sstp
-
-[client-ip-range]
-0.0.0.0/0
-```
-
-编辑 `/etc/ppp/chap-secrets`，改用户名/密码：
-
-```
-"ros1"  *  "ChangeMe123"  *
-```
-
-### 3.5 开启 IP 转发（必需）
-
-```bash
-echo 'net.ipv4.ip_forward=1' | sudo tee /etc/sysctl.d/99-sstpd.conf
-sudo sysctl -p /etc/sysctl.d/99-sstpd.conf
-```
-
-### 3.6 可选：客户端借服务端出公网 + 放行端口
-
-如果客户端要通过隧道访问公网，给隧道接口做 NAT：
-
-```bash
-sudo nft add table inet sstpd
-sudo nft add chain inet sstpd postrouting '{ type nat hook postrouting priority srcnat; policy accept; }'
-sudo nft add rule  inet sstpd postrouting iifname "sstp+" masquerade
-```
-
-如果服务端有防火墙，放行 SSTP 端口（示例 TCP/443）：
-
-```bash
-sudo nft add rule inet filter input tcp dport 443 accept
-```
-
-### 3.7 启动 / 管理
+在云安全组和 Debian 主机防火墙放行入站 TCP/443；若能确定拨入端公网源地址，优先限制来源，也可收紧 `[client-ip-range]`。若 443 已被其他应用占用，修改 `[sstp] port`，并同步 RouterOS 和防火墙。`[connlimit]` 在认证前按来源 IPv4 限制新连接频率；多个站点共用同一个公网出口时会共享限额。它不是并发会话或账号密码重试限制。
 
 ```bash
 sudo systemctl daemon-reload
 sudo systemctl enable --now sstpd
-systemctl status sstpd
+sudo systemctl status sstpd
+sudo ss -ltnp '( sport = :443 )'
 ```
 
-常用命令：
-
-```bash
-systemctl start   sstpd    # 启动
-systemctl stop    sstpd    # 停止
-systemctl restart sstpd    # 重启（端口/证书等结构性变更用）
-systemctl reload  sstpd    # 热重载配置（IP 池/账号等常规变更用）
-```
-
-`reload` 通过 accel-ppp 本机 CLI 通道执行（`accel-ppp.conf` 里已配置 `[cli] tcp=127.0.0.1:2001`）。
-
----
+修改 `/etc/accel-ppp.conf` 或更新证书后，运行 `sudo systemctl restart sstpd`，**会中断现有会话**。默认没有管理 CLI，也不提供 `systemctl reload sstpd`。只编辑现有 `/etc/ppp/chap-secrets` 的内容无需重启，新拨号读取新内容；撤销账号不会主动踢掉已连接的设备。
 
 ## 4. RouterOS 客户端
 
-在 MikroTik 上创建 SSTP 客户端：
+RouterOS 必须信任服务端证书的签发链。若缺少 CA，从 CA 的可信渠道取得证书，核对指纹后通过 RouterOS 的 **System → Certificates** 导入所需 CA 并标记为可信；不要把服务端私钥上传至路由器。确认 RouterOS 系统时间准确，再设置客户端（将域名、端口及凭据换成实际值）：
 
-```
+```routeros
 /interface sstp-client add \
-  name=sstp-to-jp \
-  connect-to=<服务端公网IP或域名> \
-  port=8443 \
-  user=ros1 \
-  password=ChangeMe123 \
+  name=sstp-to-server \
+  connect-to=vpn.example.com \
+  port=443 \
+  user=router1 \
+  password="替换为强随机密码" \
   profile=default-encryption \
-  authentication=mschap1,mschap2 \
+  authentication=mschap2 \
   tls-version=only-1.2 \
   ciphers=aes256-sha,aes256-gcm-sha384 \
   pfs=no \
-  add-sni=no \
-  verify-server-certificate=no \
-  verify-server-address-from-certificate=no \
+  add-sni=yes \
+  verify-server-certificate=yes \
+  verify-server-address-from-certificate=yes \
+  add-default-route=no \
   disabled=no
 ```
 
-> **重要**：RouterOS 的 `port` 才是 SSTP 端口；`proxy-port` 是 HTTP 代理端口，不是
-> SSTP 端口。如果你改成了 `8443`，应设置 `port=8443`，**不要设置 `proxy-port=8443`**。
+这里的 TLS 1.2 套件用于 RouterOS 兼容，不能提供前向保密（PFS）。排错时应优先修复证书信任、SAN、系统时间和套件配置，不要关闭服务端证书或地址校验。此示例只面向 RouterOS，不保证其他 SSTP 客户端兼容。
 
-隧道网段与站点路由：
+## 5. 按需配置转发与路由
 
+只在 Debian 需要转发到其他网络时开启 IPv4 转发：
+
+```bash
+printf '%s\n' 'net.ipv4.ip_forward=1' | sudo tee /etc/sysctl.d/99-sstpd.conf
+sudo sysctl -p /etc/sysctl.d/99-sstpd.conf
 ```
-/ip route add dst-address=172.16.2.0/24 gateway=sstp-ros comment="sstp tunnel"
-/ip route add dst-address=<服务端内网网段> gateway=sstp-ros comment="sstp to server-lan"
-```
 
-- 首次部署建议保持 `verify-server-certificate=no` 和 `verify-server-address-from-certificate=no`，
-  先确认能拨通；之后再按需要开启证书校验。
-- 如果要用正式证书并开启 `verify-server-certificate=yes`，证书 SAN 必须包含 RouterOS
-  的 `connect-to` 域名。否则 TLS 握手会在证书校验阶段失败，日志表现为
-  `sstp: read: Input/output error`。
-- `authentication` 可选 `mschap1` / `mschap2` / `pap` / `chap`，需与服务端启用的认证模块匹配（默认均已启用）。
-- 上面的 `ciphers=aes256-sha,aes256-gcm-sha384` + `pfs=no` 是已实测可用的 RouterOS
-  组合，与本仓库的 `ssl-ciphers` 兼容。
-- `add-sni=no` 对应服务端 `[sstp] host-name` 保持注释。如果服务端启用了 `host-name`
-  做 SNI 校验，RouterOS 这里要改成 `add-sni=yes`。
+### 站点互联（通常不需要 NAT）
 
-### 4.1 可选：开启 RouterOS 的服务端证书校验
+以 RouterOS LAN `192.168.30.0/24`、Debian 侧 LAN `192.168.40.0/24` 和 RouterOS 固定隧道地址 `172.16.2.201` 为例：
 
-当前可拨通的配置里 `verify-server-certificate=no` 是关键项。之所以设置成 `yes` 会失败，
-通常是因为 RouterOS 无法验证服务端证书链，而不是 accel-ppp 的 SSL 配置问题。
-
-如果要开启证书校验，需要同时满足：
-
-1. 服务端证书 SAN 必须包含 RouterOS 的 `connect-to` 域名：
-
-   ```bash
-   openssl x509 -in /etc/ssl/sstp/fullchain.pem -noout -ext subjectAltName
-   ```
-
-   输出里应包含 `DNS:sstp-jp.ixmu.eu.org` 或 `DNS:*.ixmu.eu.org`。
-
-   > 证书路径必须和 `/etc/accel-ppp.conf` 中 `ssl-pemfile` 指向的文件一致。
-   > 如果实际路径是 `/etc/ssl/dnsmgr/ixmu.eu.org.crt.pem`，就检查那个文件。
-
-2. 把服务端证书链的 CA 导入 RouterOS，并设为 `trusted=yes`。
-
-   RouterOS 默认不信任 LiteSSL 等非内置 CA，所以你的证书颁发机构是
-   `LiteSSL RSA CA 2025` 时，必须把该 CA 证书导入 RouterOS。
-
-   在 Debian 服务端提取服务端证书链里的 CA（跳过第一张叶子证书）：
-
-   ```bash
-   openssl s_client -connect 127.0.0.1:8443 -showcerts </dev/null 2>/dev/null \
-     | awk '/BEGIN CERT/{n++} n>1{print}' > /tmp/litessl-ca-chain.pem
-   ```
-
-   把 `/tmp/litessl-ca-chain.pem` 上传到 RouterOS Files。如果里面包含多张 CA，
-   建议在 RouterOS 中逐个导入；导入后把根 CA 设为 trusted：
+1. 在 RouterOS 上配置到 Debian 侧 LAN 的路由：
 
    ```routeros
-   /certificate import file-name=litessl-ca-chain.pem passphrase=""
-   /certificate print
-   /certificate set [find name~"LiteSSL"] trusted=yes
+   /ip route add dst-address=192.168.40.0/24 gateway=sstp-to-server comment="SSTP server LAN"
    ```
 
-   如果是 Let's Encrypt，则导入 `ISRG Root X1`，命令同理：
-   `/certificate set [find name~"ISRG"] trusted=yes`。
+2. 等待 PPP 会话上线，在 Debian 上确认 `ip route get 172.16.2.201` 指向 `sstpN`，再配置回程路由：
 
-3. 在 SSTP 客户端开启校验：
-
-   ```routeros
-   /interface sstp-client set [find name=sstp-to-jp] \
-       verify-server-certificate=yes \
-       verify-server-address-from-certificate=yes
+   ```bash
+   sudo ip route replace 192.168.30.0/24 via 172.16.2.201
    ```
 
-> 安全提示：`verify-server-certificate=no` 会关闭服务端证书校验，适合内网或临时测试；
-> 公网长期使用建议按本节开启校验。开启后如果又出现
-> `sstp: read: Input/output error`，先检查 RouterOS 的 CA 是否已导入并 trusted。
+   接口断开后这条路由可能消失。要自动恢复，应在匹配该站点的 PPP 上线事件中重装路由，不要在隧道尚未建立时只执行一次。
 
----
+3. 在两端防火墙允许相应的转发。若 Debian 侧 LAN 使用其他默认网关，该网关也需要经 Debian 返回 `192.168.30.0/24` 的路由；不要为掩盖缺少回程路由而给站点互联加 NAT。
 
-## 5. 站点回程路由（两端内网互通的必需项）
+### 可选：客户端经 Debian 出公网
 
-要让服务端访问 RouterOS 那一侧的内网（例如 `192.168.30.0/24`），服务端需要回程路由。
+先在 RouterOS 配置所需的目标或策略路由，确保 SSTP 服务端的公网 IP 仍经原 WAN 可达。服务端 NAT 不会自动改变客户端选路。以下 nftables 示例只匹配默认动态隧道地址并通过 `eth0` 出口做 NAT，不包含固定地址 `.201` 和 RouterOS LAN `192.168.30.0/24`。若需要转发这些源地址，请显式加入所需地址，避免误匹配其他转发流量。
 
-推荐先给账号固定隧道 IP（改 `chap-secrets` 第 4 列）：
-
+```nft
+table ip sstpd {
+  chain postrouting {
+    type nat hook postrouting priority srcnat; policy accept;
+    oifname "eth0" ip saddr 172.16.2.10-200 masquerade
+  }
+}
 ```
-"ros1"  *  "ChangeMe123"  172.16.2.10
-```
 
-然后在服务端加回程路由：
+按实际出口接口修改，并将规则合并到系统实际加载的 nftables 配置。现有 forward 策略仍须放行对应的隧道→公网流量和已建立连接的回包。不要清空已有规则来套用示例。
+
+## 6. 排错和验证
 
 ```bash
-sudo ip route replace 192.168.30.0/24 via 172.16.2.10
+sudo journalctl -u sstpd -b
+sudo tail -n 50 /var/log/accel-ppp/{emerg,error,accel-ppp}.log
+ip -brief address
 ```
 
-> 手动 `ip route` 重启后不保留；需要持久化时，可把它加进你自己的网络管理方式
-> （如 `/etc/network/interfaces` 的 `post-up`、NetworkManager 或一个开机服务）。
-> 本仓库不再提供回程路由注入脚本，以保持最小文件集。
+| 现象 | 优先检查 |
+| --- | --- |
+| 服务退出或无监听 | 端口是否被占用、证书/私钥能否加载、服务是否用了补丁后的二进制 |
+| TCP 通但 TLS 失败 | RouterOS 时间与 CA 信任、SAN 与拨号域名、证书是否为 RSA，及两端 TLS 1.2 套件 |
+| TLS 成功但 PPP 失败 | `/dev/ppp` 与内核模块、MS-CHAPv2、账号密码、固定地址或动态池配置 |
+| 隧道已连接但 LAN 不通 | 两端地址是否重叠、PPP 上线后的回程路由、`ip_forward` 和 forward 规则 |
 
-如果客户端只是「借服务端上网」，不需要回程路由，完成第 3.6 节的 NAT 即可。
-
----
-
-## 6. 排错
-
-看日志：
+可从客户端所在网络的 Linux 主机验证 TLS（私有 CA 用 `-CAfile` 指定）：
 
 ```bash
-journalctl -u sstpd -f
-tail -f /var/log/accel-ppp/accel-ppp.log /var/log/accel-ppp/error.log
+openssl s_client -connect vpn.example.com:443 -servername vpn.example.com \
+  -verify_hostname vpn.example.com -verify_return_error -tls1_2 \
+  -cipher 'AES256-GCM-SHA384:AES256-SHA' -brief </dev/null
 ```
 
-看在线会话：
-
-```bash
-/usr/local/bin/accel-cmd -H 127.0.0.1 -p 2001 show sessions
-```
-
-常见问题：
-
-| 现象 | 处理 |
-|---|---|
-| 端口被占用 | 改 `[sstp] port` 为 `4443` 等，`systemctl restart sstpd` |
-| 证书路径/私钥错误 | 检查 `ssl-pemfile` / `ssl-keyfile` 路径与权限，改完 `restart` |
-| 按 IP 拨号但 TLS 失败 | 保持 `[sstp] host-name` 注释（默认已注释） |
-| RouterOS 自签证书/证书校验拨号失败 | 客户端 `verify-server-certificate=no`，并同时设 `verify-server-address-from-certificate=no` |
-| RouterOS 拨号时把 `proxy-port` 当端口用 | `proxy-port` 是 HTTP 代理端口；改 SSTP 端口只改 `port`，`proxy-port` 保持 `0` 或清空 |
-| 日志反复 `sstp: started` 后 `sstp: read: Input/output error` | TLS 握手失败，未进入 PPP：先确认 RouterOS 为 `tls-version=only-1.2`，关闭 `verify-server-certificate=no` / `verify-server-address-from-certificate=no`，并清空 `proxy-port`；再确认证书 SAN 包含 `connect-to` 域名。用 `openssl s_client -tls1_2 -cipher 'AES256-SHA:AES256-GCM-SHA384'` 测试服务端 TLS 1.2 套件 |
-| 能拨上但站点不通 | 检查 `net.ipv4.ip_forward=1`、两端路由、服务端回程路由 |
-| 改账号后想立即生效 | `systemctl reload sstpd`（或重新拨号；已建隧道不受影响） |
-
----
-
-## 7. 说明与限制
-
-- **协议**：SSTP = PPP over TLS over TCP；认证默认启用 MS-CHAPv1 / MS-CHAPv2 / CHAP-MD5 / PAP。
-- **不支持 Windows 原生 SSTP**：Windows 客户端强制 EAP-MSCHAPv2，本配置未启用 EAP 模块。
-- **无证书自动续期**：证书更新后手动覆盖文件，然后 `systemctl restart sstpd`。
-- **无部署/卸载脚本**：部署就是「编译 + 复制 3 个文件 + 改配置 + 开转发」。
-- 二进制安装到 `/usr/local`：`/usr/local/sbin/accel-pppd`、`/usr/local/bin/accel-cmd`。
+有 Python 3 时，也可用 `python3 tests/sstp_smoke.py /usr/local/sbin/accel-pppd` 验证回环端口冲突、证书缺失和正常 TLS 握手。测试只用临时配置及本机回环，不替代 RouterOS 实机拨号、PPP 分址和双向路由验收。

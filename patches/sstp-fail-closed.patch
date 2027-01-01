@@ -1,0 +1,45 @@
+diff --git a/accel-pppd/ctrl/sstp/sstp.c b/accel-pppd/ctrl/sstp/sstp.c
+index 0920f5a..8a8c425 100644
+--- a/accel-pppd/ctrl/sstp/sstp.c
++++ b/accel-pppd/ctrl/sstp/sstp.c
+@@ -2685,10 +2685,12 @@ static void ssl_load_config(struct sstp_serv_t *serv, const char *servername)
+ 	X509 *cert = NULL;
+ 	BIO *in = NULL;
+ 	char *opt;
++	int tls_required = 0;
+ 
+ 	opt = conf_get_opt("sstp", "accept");
+ 	if (opt && strhas(opt, "ssl", ',')) {
+ 	legacy_ssl:
++		tls_required = 1;
+ 		ssl_ctx = SSL_CTX_new(SSLv23_server_method());
+ 		if (!ssl_ctx) {
+ 			log_error("sstp: %s error: %s\n", "SSL_CTX_new", ERR_error_string(ERR_get_error(), NULL));
+@@ -2926,6 +2928,10 @@ error:
+ 		X509_free(cert);
+ 	if (in && !BIO_free(in))
+ 		abort();
++	if (tls_required && !serv->ssl_ctx) {
++		log_emerg("sstp: refusing to start without TLS\n");
++		exit(EXIT_FAILURE);
++	}
+ }
+ 
+ static void ev_mppe_keys(struct ev_mppe_keys_t *ev)
+@@ -3123,7 +3129,7 @@ static void sstp_init(void)
+ 	serv.hnd.fd = socket(addr->u.sa.sa_family, SOCK_STREAM, 0);
+ 	if (serv.hnd.fd < 0) {
+ 		log_emerg("sstp: failed to create server socket: %s\n", strerror(errno));
+-		return;
++		exit(EXIT_FAILURE);
+ 	}
+ 
+ 	value = fcntl(serv.hnd.fd, F_GETFD);
+@@ -3216,6 +3222,7 @@ error_unlink:
+ 		unlink(addr->u.sun.sun_path);
+ error_close:
+ 	close(serv.hnd.fd);
++	exit(EXIT_FAILURE);
+ }
+ 
+ DEFINE_INIT(20, sstp_init);

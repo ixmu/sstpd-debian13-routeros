@@ -3,3 +3,8 @@
 *.key
 *.crt
 *.p12
+*.pfx
+
+# 本地账号文件可能包含明文密码，禁止提交
+chap-secrets
+*.local
